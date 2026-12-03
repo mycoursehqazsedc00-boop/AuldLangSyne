@@ -258,13 +258,33 @@ AuldLangSyne.independentProfile = true
 
 function AuldLangSyne:OnEnable()
 	self:RegisterEvent("FRIENDLIST_UPDATE", "UpdateFriends")
+	self:RegisterEvent("PLAYER_TARGET_CHANGED", "OnTargetChanged")
 	self:SecureHook("FriendsList_Update", "ShowFriends")
 	self:SecureHook("IgnoreList_Update", "ShowIgnore")
 	self:SecureHook("GuildStatus_Update", "ShowGuild")
-	self:SecureHook(GameTooltip, "SetUnit", "ScanTooltip")
+	if CLASSIC_API_VERSION ~= nil and GameTooltip.HasScript and GameTooltip:HasScript("OnTooltipSetUnit") and GameTooltip.HookScript then
+		if not self.tooltipSetUnitHooked then
+			self.tooltipSetUnitHooked = true
+			GameTooltip:HookScript("OnTooltipSetUnit", function()
+				if not AuldLangSyne:IsActive() then return end
+				local name, unit = this:GetUnit()
+				if unit then
+					AuldLangSyne:ScanTooltip(this, unit)
+				elseif name and name ~= "" and name ~= UNKNOWNOBJECT then
+					AuldLangSyne:AddNotesToTooltip(name)
+				end
+			end)
+		end
+	else
+		self:SecureHook(GameTooltip, "SetUnit", "ScanTooltip")
+	end
 	self:Hook("GetWhoInfo", "ScanWho", true)
 	self:SecureHook("SendWho", function(filter) self:ListenFor("Who") end)
 	--self:Hook("SetWhoToUI", function(state) self:Print("SetWhoToUI", state); self.hooks["SetWhoToUI"](state) end)
+end
+
+function AuldLangSyne:OnTargetChanged()
+	self:ScanUnit("target")
 end
 
 function AuldLangSyne:CHAT_MSG_SYSTEM(message)
@@ -345,7 +365,7 @@ function AuldLangSyne:ShowFriends()
 			end
 
 			-- Do we know anything about them?
-			if name and self.db.realm.chars[name] and self.db.realm.chars[name].level then
+			if name and self.db.realm.chars[name] and (self.db.realm.chars[name].level or self.db.realm.chars[name].class) then
 				self:Debug("Munging "..name)
 				local nameLocationText = getglobal("FriendsFrameFriendButton"..(i).."ButtonTextNameLocation");
 				local infoText = getglobal("FriendsFrameFriendButton"..(i).."ButtonTextInfo");
@@ -395,7 +415,7 @@ function AuldLangSyne:ShowFriends()
 					end
 					local areaStr = area or ""
 					local statusStr = (status and status ~= "") and (" ("..status..")") or ""
-					local nlt = (connected and "" or "|cff999999")..(self.db.profile.show.color.class and ("|cff"..classHex) or "")..name..(self.db.profile.show.color.class and "|r" or "")..(connected and "" or "|cff999999")..(self.db.profile.show.pvp and (" / R"..pvprank) or "")..(self.db.profile.show.clevels and (" / L"..self.db.realm.chars[name].level) or "")..((self.db.profile.show.guild and self.db.realm.chars[name].guild) and (" / "..self.db.realm.chars[name].guild) or "")..(connected and (" / "..areaStr..statusStr) or ((lastseen ~= "") and (" / "..lastseen) or ""))
+					local nlt = (connected and "" or "|cff999999")..(self.db.profile.show.color.class and ("|cff"..classHex) or "")..name..(self.db.profile.show.color.class and "|r" or "")..(connected and "" or "|cff999999")..(self.db.profile.show.pvp and (" / R"..pvprank) or "")..(self.db.profile.show.clevels and (" / L"..(self.db.realm.chars[name].level or "?")) or "")..((self.db.profile.show.guild and self.db.realm.chars[name].guild) and (" / "..self.db.realm.chars[name].guild) or "")..(connected and (" / "..areaStr..statusStr) or ((lastseen ~= "") and (" / "..lastseen) or ""))
 					local it = "|cff999999"..((self.db.realm.chars[name].note and (self.db.realm.chars[name].note ~= "")) and self.db.realm.chars[name].note or "")
 
 					nameLocationText:SetText(nlt)
@@ -410,7 +430,13 @@ function AuldLangSyne:ShowFriends()
 					else
 						nameLocationText:SetText(format(FRIENDS_LIST_OFFLINE_TEMPLATE, nlt))
 					end
-					infoText:SetText(format(FRIENDS_LEVEL_TEMPLATE, level, it))
+					if tonumber(level) then
+						infoText:SetText(format(FRIENDS_LEVEL_TEMPLATE, tonumber(level), it))
+					elseif string.find(FRIENDS_LEVEL_TEMPLATE, "%%d") then
+						infoText:SetText(format(string.gsub(FRIENDS_LEVEL_TEMPLATE, "%%d", "?"), it))
+					else
+						infoText:SetText(format(FRIENDS_LEVEL_TEMPLATE, "?", it))
+					end
 				end
 				-- Make sure we're not overflowing
 				if nameLocationText:GetWidth() > 275 then
@@ -478,54 +504,66 @@ function AuldLangSyne:ShowGuild()
 	end
 end
 
+function AuldLangSyne:ScanUnit(unitid)
+	if not unitid or not UnitIsPlayer(unitid) then return nil end
+	local name = UnitName(unitid)
+	if not name or name == "" or name == UNKNOWNOBJECT then return nil end
+	if self.db.realm.chars[name] ~= nil then
+		self:Debug("We know", name)
+		self.db.realm.chars[name].rank = UnitPVPRank(unitid)
+		self.db.realm.chars[name].race = UnitRace(unitid)
+		self.db.realm.chars[name].class = UnitClass(unitid)
+		local lvl = UnitLevel(unitid)
+		if lvl and lvl > 0 then
+			self.db.realm.chars[name].level = lvl
+		end
+
+		local sex = UnitSex(unitid)
+		-- 1: neuter/unknown, 2: male, 3: female
+		-- We're not storing the output of UnitSex directly, for Blizzard has been known to change it.
+		if sex == 2 then
+			self.db.realm.chars[name].sex = MALE
+		elseif sex == 3 then
+			self.db.realm.chars[name].sex = FEMALE
+		end
+
+		local unitFaction = UnitFactionGroup(unitid)
+		if unitFaction then
+			self.db.realm.chars[name].faction = (unitFaction == "Horde") and "0" or "1"
+		end
+
+		local guildName, guildRankName, guildRankIndex = GetGuildInfo(unitid)
+		self.db.realm.chars[name].guild = guildName
+		self.db.realm.chars[name].guildRank = guildRankName
+
+		self.db.realm.chars[name].updated = time()
+
+		if FriendsFrame:IsVisible() and FriendsFrame.selectedTab == 1 then
+			FriendsList_Update()
+		end
+	end
+	return name
+end
+
+function AuldLangSyne:AddNotesToTooltip(name)
+	if name and self.db.profile.show.intooltip and self:CanMessWithGameTooltip() then
+		if self.db.realm.chars[name] and self.db.realm.chars[name].note then
+			self:AddToGameTooltipAndFixHeight(L["Friend: "] .. self.db.realm.chars[name].note, 0.5, 0.5, 0.5)
+		end
+		if self.db.realm.guild[name] then
+			self:AddToGameTooltipAndFixHeight(L["Guild: "] .. self.db.realm.guild[name], 0.5, 0.5, 0.5)
+		end
+		if self.db.realm.ignore[name] then
+			self:AddToGameTooltipAndFixHeight(L["Ignore: "] .. self.db.realm.ignore[name], 0.5, 0.5, 0.5)
+		end
+	end
+end
+
 function AuldLangSyne:ScanTooltip(object, unitid)
 	self:Debug(unitid)
-
-	if UnitIsPlayer(unitid) then
-		local name = UnitName(unitid)
-		if not name or name == "" or name == UNKNOWNOBJECT then return end
-		if self.db.realm.chars[name] ~= nil then
-			self:Debug("We know",name)
-			self.db.realm.chars[name].rank = UnitPVPRank(unitid)
-			self.db.realm.chars[name].race = UnitRace(unitid)
-			self.db.realm.chars[name].class = UnitClass(unitid)
-			self.db.realm.chars[name].level = UnitLevel(unitid)
-
-			local sex = UnitSex(unitid)
-			-- 1: neuter/unknown, 2: male, 3: female
-			-- We're not storing the output of UnitSex directly, for Blizzard has been known to change it.
-			if sex == 2 then
-				self.db.realm.chars[name].sex = MALE
-			elseif sex == 3 then
-				self.db.realm.chars[name].sex = FEMALE
-			end
-
-			local unitFaction = UnitFactionGroup(unitid)
-			if unitFaction then
-				self.db.realm.chars[name].faction = (unitFaction == "Horde") and "0" or "1"
-			end
-
-			local guildName, guildRankName, guildRankIndex = GetGuildInfo(unitid)
-			self.db.realm.chars[name].guild = guildName
-			self.db.realm.chars[name].guildRank = guildRankName
-
-			self.db.realm.chars[name].updated = time()
-
-			if FriendsFrame:IsVisible() and FriendsFrame.selectedTab == 1 then
-				FriendsList_Update()
-			end
-		end
-		if self.db.profile.show.intooltip and self:CanMessWithGameTooltip() then
-			if self.db.realm.chars[name] and self.db.realm.chars[name].note then
-				self:AddToGameTooltipAndFixHeight(L["Friend: "] .. self.db.realm.chars[name].note, 0.5, 0.5, 0.5)
-			end
-			if self.db.realm.guild[name] then
-				self:AddToGameTooltipAndFixHeight(L["Guild: "] .. self.db.realm.guild[name], 0.5, 0.5, 0.5)
-			end
-			if self.db.realm.ignore[name] then
-				self:AddToGameTooltipAndFixHeight(L["Ignore: "] .. self.db.realm.ignore[name], 0.5, 0.5, 0.5)
-			end
-		end
+	local name = self:ScanUnit(unitid)
+	if name then
+		self:AddNotesToTooltip(name)
 	end
 end
 
