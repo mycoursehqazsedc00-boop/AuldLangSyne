@@ -30,6 +30,7 @@ local defaults_profile = {
 		intooltip = true,
 		onlogon = true,
 		onwho = true,
+		notify = true,
 	},
 }
 
@@ -164,7 +165,21 @@ local options = {
 						AuldLangSyne.db.profile.show.onwho = t
 					end,
 				},
+				notify = {
+					name = "Taskbar notify on logon", type = "toggle",
+					desc = "Flashes the taskbar icon via UnitXP SP3 when a friend logs on.",
+					get = function() return AuldLangSyne.db.profile.show.notify end,
+					set = function(t)
+						AuldLangSyne.db.profile.show.notify = t
+					end,
+				},
 			},
+		},
+		find = {
+			name = "find", type = "text", get = false,
+			usage = "<keyword>",
+			desc = "Search saved notes across friends, guild, and ignore lists",
+			set = "FindNotes",
 		},
 	},
 }
@@ -257,6 +272,7 @@ AuldLangSyne.hideWithoutStandby = true
 AuldLangSyne.independentProfile = true
 
 function AuldLangSyne:OnEnable()
+	self.hasUnitXP = pcall(UnitXP, "nop", "nop")
 	self:RegisterEvent("FRIENDLIST_UPDATE", "UpdateFriends")
 	self:RegisterEvent("PLAYER_TARGET_CHANGED", "OnTargetChanged")
 	self:SecureHook("FriendsList_Update", "ShowFriends")
@@ -291,12 +307,17 @@ function AuldLangSyne:CHAT_MSG_SYSTEM(message)
 	self:Debug("CHAT_MSG_SYSTEM", message)
 	if self.listeningForLogin then
 		local name = deformat(message, ERR_FRIEND_ONLINE_SS)
-		if name and self.db.realm.chars[name] and self.db.realm.chars[name].note then
-			local note = self.db.realm.chars[name].note
-			--We schedule an event, so we can print the note _after_ the "[name] has come online" message.
-			self:ScheduleEvent(self.name.."PrintNote_"..name, function()
-					self:Print(name .. ": " .. note)
-				end, 0.1)
+		if name then
+			if self.db.profile.show.onlogon and self.db.realm.chars[name] and self.db.realm.chars[name].note then
+				local note = self.db.realm.chars[name].note
+				--We schedule an event, so we can print the note _after_ the "[name] has come online" message.
+				self:ScheduleEvent(self.name.."PrintNote_"..name, function()
+						self:Print(name .. ": " .. note)
+					end, 0.1)
+			end
+			if self.db.profile.show.notify and self.hasUnitXP then
+				pcall(UnitXP, "notify", "taskbarIcon")
+			end
 		end
 	end
 	if self.listeningForWho then
@@ -337,7 +358,7 @@ end
 
 function AuldLangSyne:ShowFriends()
 	self:Debug("ShowFriends")
-	if self.db.profile.show.onlogon then
+	if self.db.profile.show.onlogon or self.db.profile.show.notify then
 		--This might be a friend-has-signed-on update.  So:
 		--(Note that this is why we're not just using a bucket event or throttled event.)
 		self:ListenFor("Login")
@@ -652,6 +673,85 @@ function AuldLangSyne:DumpData()
 	self:Debug("Printing friends")
 	for name, info in pairs(self.db.realm.chars) do
 		self:Print((name or info.pvp) .. " [" .. (info.level or "?") .. "]" .. (info.guild and (" <"..info.guild..">") or "") .. ", a " .. (info.race and (info.race.." ") or "") .. (info.class or UNKNOWN) .. " last seen on " .. (info.updated and date(nil, info.updated) or "unknown"))
+	end
+end
+
+function AuldLangSyne:FindNotes(query)
+	if not query or query == "" then return end
+	local q = strlower(query)
+	local count = 0
+	for name, info in pairs(self.db.realm.chars) do
+		if info.note and info.note ~= "" then
+			if strfind(strlower(name), q, 1, true) or strfind(strlower(info.note), q, 1, true) then
+				self:Print("[Friend] " .. name .. ": " .. info.note)
+				count = count + 1
+			end
+		end
+	end
+	for name, note in pairs(self.db.realm.guild) do
+		if note and note ~= "" then
+			if strfind(strlower(name), q, 1, true) or strfind(strlower(note), q, 1, true) then
+				self:Print("[Guild] " .. name .. ": " .. note)
+				count = count + 1
+			end
+		end
+	end
+	for name, note in pairs(self.db.realm.ignore) do
+		if note and note ~= "" then
+			if strfind(strlower(name), q, 1, true) or strfind(strlower(note), q, 1, true) then
+				self:Print("[Ignore] " .. name .. ": " .. note)
+				count = count + 1
+			end
+		end
+	end
+	if count == 0 then
+		self:Print("No matching notes found for: " .. query)
+	end
+end
+
+function AuldLangSyne:OnTooltipUpdate()
+	local numFriends = GetNumFriends()
+	local onlineCount = 0
+	for i = 1, numFriends do
+		local _, _, _, _, connected = GetFriendInfo(i)
+		if connected then
+			onlineCount = onlineCount + 1
+		end
+	end
+
+	local cat = tablet:AddCategory(
+		"columns", 3,
+		"text", "Online Friends (" .. onlineCount .. "/" .. numFriends .. ")",
+		"text2", "Zone",
+		"text3", "Note"
+	)
+
+	if onlineCount == 0 then
+		cat:AddLine("text", "No friends online.", "textR", 0.6, "textG", 0.6, "textB", 0.6)
+		return
+	end
+
+	for i = 1, numFriends do
+		local name, level, class, area, connected, status = GetFriendInfo(i)
+		if connected and name then
+			local r, g, b = 1, 1, 1
+			if class then
+				r, g, b = BC:GetColor(class)
+			end
+			local label = "[" .. (level or "?") .. "] " .. name
+			if status and status ~= "" then
+				label = label .. " (" .. status .. ")"
+			end
+			local note = (self.db.realm.chars[name] and self.db.realm.chars[name].note) or ""
+			cat:AddLine(
+				"text", label,
+				"textR", r, "textG", g, "textB", b,
+				"text2", area or "",
+				"text2R", 0.8, "text2G", 0.8, "text2B", 0.8,
+				"text3", note,
+				"text3R", 0.6, "text3G", 0.6, "text3B", 0.6
+			)
+		end
 	end
 end
 
